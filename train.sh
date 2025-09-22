@@ -1,5 +1,5 @@
 mkdir -p /root/worker/data/nuscenes
-#将hds的路径挂到开发者的数据集路径
+
 ln -s /data-engine/haomo-algorithms/release/algorithms/manual_created_cards/628c5f667844160dda20fcc8/samples /root/worker/data/nuscenes/
 ln -s /data-engine/haomo-algorithms/release/algorithms/manual_created_cards/628c5f667844160dda20fcc8/sweeps /root/worker/data/nuscenes/
 ln -s /data-engine/haomo-algorithms/nuscenes/lidarseg /root/worker/data/nuscenes/

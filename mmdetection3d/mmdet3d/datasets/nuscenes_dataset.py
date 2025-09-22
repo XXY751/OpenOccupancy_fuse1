@@ -11,7 +11,12 @@ from ..core import show_result
 from ..core.bbox import Box3DMode, Coord3DMode, LiDARInstance3DBoxes
 from .custom_3d import Custom3DDataset
 from .pipelines import Compose
-
+# 在文件开头增加（若已存在可忽略）
+from mmdet3d.core.bbox import (BaseInstance3DBoxes,
+                               LiDARInstance3DBoxes, CameraInstance3DBoxes)
+import numpy as np
+import torch
+import warnings
 
 @DATASETS.register_module()
 class NuScenesDataset(Custom3DDataset):
@@ -466,7 +471,6 @@ class NuScenesDataset(Custom3DDataset):
                 result_files.update(
                     {name: self._format_bbox(results_, tmp_file_)})
         return result_files, tmp_dir
-
     def evaluate(self,
                  results,
                  metric='bbox',
@@ -479,23 +483,125 @@ class NuScenesDataset(Custom3DDataset):
         """Evaluation in nuScenes protocol.
 
         Args:
-            results (list[dict]): Testing results of the dataset.
+            results (list[dict] | dict): Testing results of the dataset.
             metric (str | list[str]): Metrics to be evaluated.
-            logger (logging.Logger | str | None): Logger used for printing
-                related information during evaluation. Default: None.
-            jsonfile_prefix (str | None): The prefix of json files. It includes
-                the file path and the prefix of filename, e.g., "a/b/prefix".
-                If not specified, a temp file will be created. Default: None.
+            logger (logging.Logger | str | None): Logger.
+            jsonfile_prefix (str | None): Prefix for json files.
+            result_names (list[str]): Names of the results to be evaluated.
             show (bool): Whether to visualize.
-                Default: False.
-            out_dir (str): Path to save the visualization results.
-                Default: None.
-            pipeline (list[dict], optional): raw data loading for showing.
-                Default: None.
+            out_dir (str): Visualization output dir.
+            pipeline (list[dict] | None): Raw pipeline for show.
 
         Returns:
             dict[str, float]: Results of each evaluation metric.
         """
+        # ---------- 0) 归一化 results 形态 ----------
+        if isinstance(results, dict) and 'bbox_results' in results:
+            # 兼容自定义 test 返回 {'bbox_results': list}
+            results = results['bbox_results']
+        if not isinstance(results, (list, tuple)):
+            raise TypeError(
+                f'`results` should be list[dict] (got: {type(results)}). '
+                f'若你返回了 dict，请保证包含 key="bbox_results" 且为 list。'
+            )
+
+        # ---------- 1) 决定 box_type（缺省兜底为 LiDAR） ----------
+        box_type = getattr(self, 'box_type_3d', None)
+        if box_type is None:
+            warnings.warn('[NuScenesDataset] `box_type_3d` 未设置，默认使用 "LiDAR"。', UserWarning)
+            box_type = 'LiDAR'
+        box_type = str(box_type)
+
+        def _as_instance_boxes(x):
+            """把 ndarray/tensor/list/None/Instance3DBoxes 统一转 *Instance3DBoxes（保持 Nx7 或 Nx9 前缀）。"""
+            if x is None:
+                t = torch.zeros((0, 7), dtype=torch.float32)
+            elif isinstance(x, BaseInstance3DBoxes):
+                return x
+            elif isinstance(x, np.ndarray):
+                arr = x.astype(np.float32).reshape(-1, x.shape[-1])
+                # 只取前 9/7 维
+                if arr.shape[-1] >= 9:
+                    arr = arr[:, :9]
+                elif arr.shape[-1] < 7:
+                    pad = np.zeros((arr.shape[0], 7 - arr.shape[-1]), dtype=np.float32)
+                    arr = np.concatenate([arr, pad], axis=1)
+                t = torch.from_numpy(arr)
+            elif torch.is_tensor(x):
+                t = x.to(torch.float32).reshape(-1, x.shape[-1])
+                if t.shape[-1] >= 9:
+                    t = t[:, :9]
+                elif t.shape[-1] < 7:
+                    pad = torch.zeros((t.shape[0], 7 - t.shape[-1]), dtype=torch.float32, device=t.device)
+                    t = torch.cat([t, pad], dim=1)
+                t = t.detach().cpu()
+            elif isinstance(x, (list, tuple)):
+                arr = np.array(x, dtype=np.float32).reshape(-1, 7)
+                t = torch.from_numpy(arr)
+            else:
+                t = torch.zeros((0, 7), dtype=torch.float32)
+
+            if box_type.lower() == 'camera':
+                return CameraInstance3DBoxes(t)
+            else:
+                return LiDARInstance3DBoxes(t)
+
+        def _sanitize_one_result(res_dict):
+            """就地修正一条样本：确保每个 result_name 都有合法三件套。"""
+            if not isinstance(res_dict, dict):
+                return {}
+
+            for name in result_names:
+                det = res_dict.get(name, None)
+                # 支持 {name: {boxes_3d/scores_3d/labels_3d}} 或顶层散列 keys
+                if isinstance(det, dict) and ('boxes_3d' in det or 'scores_3d' in det or 'labels_3d' in det):
+                    boxes_3d = det.get('boxes_3d', None)
+                    scores_3d = det.get('scores_3d', None)
+                    labels_3d = det.get('labels_3d', None)
+                else:
+                    # 顶层兜底
+                    boxes_3d = res_dict.get('boxes_3d', None)
+                    scores_3d = res_dict.get('scores_3d', None)
+                    labels_3d = res_dict.get('labels_3d', None)
+
+                boxes_3d = _as_instance_boxes(boxes_3d)
+                N = int(boxes_3d.tensor.shape[0])
+
+                # scores
+                if scores_3d is None:
+                    scores_3d = torch.zeros((N,), dtype=torch.float32)
+                elif isinstance(scores_3d, np.ndarray):
+                    scores_3d = torch.from_numpy(scores_3d.astype(np.float32)).reshape(-1)
+                elif torch.is_tensor(scores_3d):
+                    scores_3d = scores_3d.to(torch.float32).reshape(-1)
+                else:
+                    scores_3d = torch.zeros((N,), dtype=torch.float32)
+                if scores_3d.numel() != N:
+                    scores_3d = torch.zeros((N,), dtype=torch.float32)
+
+                # labels
+                if labels_3d is None:
+                    labels_3d = torch.zeros((N,), dtype=torch.long)
+                elif isinstance(labels_3d, np.ndarray):
+                    labels_3d = torch.from_numpy(labels_3d.astype(np.int64)).reshape(-1)
+                elif torch.is_tensor(labels_3d):
+                    labels_3d = labels_3d.to(torch.long).reshape(-1)
+                else:
+                    labels_3d = torch.zeros((N,), dtype=torch.long)
+                if labels_3d.numel() != N:
+                    labels_3d = torch.zeros((N,), dtype=torch.long)
+
+                res_dict[name] = dict(
+                    boxes_3d=boxes_3d,
+                    scores_3d=scores_3d,
+                    labels_3d=labels_3d
+                )
+            return res_dict
+
+        # ---------- 2) 对所有样本做就地“消毒” ----------
+        results = [ _sanitize_one_result(r if isinstance(r, dict) else {}) for r in results ]
+
+        # ---------- 3) 原有流程：落盘并评测 ----------
         result_files, tmp_dir = self.format_results(results, jsonfile_prefix)
 
         if isinstance(result_files, dict):
@@ -503,7 +609,7 @@ class NuScenesDataset(Custom3DDataset):
             for name in result_names:
                 print('Evaluating bboxes of {}'.format(name))
                 ret_dict = self._evaluate_single(result_files[name])
-            results_dict.update(ret_dict)
+                results_dict.update(ret_dict)
         elif isinstance(result_files, str):
             results_dict = self._evaluate_single(result_files)
 

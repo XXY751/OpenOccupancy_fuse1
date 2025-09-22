@@ -1,17 +1,11 @@
 from datetime import datetime
 
-# ============== 全局配置加固 ==============
 opencv_num_threads = 0
 mp_cfg = dict(mp_start_method='fork')
 cudnn_benchmark = True
 
-# 分布式参数（去掉 timeout，避免 pretty_text 报错）
 dist_params = dict(backend='nccl')
-
-# mmcv 的 DDP 配置
-ddp_cfg = dict(backend='nccl', find_unused_parameters=True)
-
-# =========================================
+ddp_cfg = dict(backend='nccl', find_unused_parameters=False)
 
 _base_ = [
     '../datasets/custom_nus-3d.py',
@@ -40,7 +34,7 @@ occ_path        = "data/nuScenes-Occupancy"
 depth_gt_path   = "data/depth_gt"
 data_root       = "data/nuscenes/"
 train_ann_file  = "data/nuscenes/nuscenes_infos_train_20.pkl"
-val_ann_file    = "data/nuscenes/nuscenes_infos_val_500.pkl"
+val_ann_file    = "data/nuscenes/nuscenes_infos_val.pkl"
 dataset_type    = 'NuscOCCDataset'
 
 class_names = [
@@ -224,7 +218,9 @@ model = dict(
             nms_type='circle',
             nms_thr=0.7,
             out_size_factor=out_size_factor,
-            voxel_size=voxel_size
+            voxel_size=voxel_size,
+            pc_range=point_cloud_range,
+            min_radius=[2]  # 注意：按 task 列表写
         )
     ),
 
@@ -273,6 +269,7 @@ train_pipeline = [
     dict(type='Collect3D', keys=['img_inputs', 'gt_occ', 'points', 'gt_bboxes_3d', 'gt_labels_3d'])
 ]
 
+# ---------------------- 验证/测试流水线：补齐检测标签 ---------------------- #
 test_pipeline = [
     dict(type='LoadPointsFromFile', coord_type='LIDAR', load_dim=5, use_dim=5),
     dict(type='LoadPointsFromMultiSweeps', sweeps_num=10, pad_empty_sweeps=True),
@@ -304,10 +301,14 @@ test_pipeline = [
         unoccupied=empty_idx,
         cal_visible=visible_mask
     ),
+    dict(type='PrepareDetAnnotations', allow_missing=True),
     dict(type='OccDefaultFormatBundle3D', class_names=class_names, with_label=False),
     dict(
         type='Collect3D',
-        keys=['img_inputs', 'gt_occ', 'points'],
+        keys=[
+            'img_inputs', 'gt_occ', 'points',
+            'gt_bboxes_3d', 'gt_labels_3d'
+        ],
         meta_keys=['pc_range','occ_size','scene_token','lidar_token']
     )
 ]
@@ -335,20 +336,36 @@ test_dataset = dict(
     classes=class_names,
     modality=input_modality,
     occ_size=occ_size,
-    pc_range=point_cloud_range
+    pc_range=point_cloud_range,
+    box_type_3d='LiDAR'
 )
 
+# ---------------------- 关键：不丢尾批 + 验证/测试不打乱 ---------------------- #
 data = dict(
     samples_per_gpu=1,
-    workers_per_gpu=2,
+    workers_per_gpu=8,
     persistent_workers=True,
     pin_memory=True,
-    drop_last=True,
+    drop_last=False,  # 训练/验证/测试统一不丢批，避免多卡条数不一致
     train=train_dataset,
     val=test_dataset,
     test=test_dataset,
     shuffler_sampler=dict(type='DistributedGroupSampler'),
     nonshuffler_sampler=dict(type='DistributedSampler')
+)
+
+# 单独明确 val/test dataloader（不同版本 MMDet/3D 的推荐写法）
+val_dataloader = dict(
+    samples_per_gpu=1,
+    workers_per_gpu=8,
+    shuffle=False,
+    drop_last=False
+)
+test_dataloader = dict(
+    samples_per_gpu=1,
+    workers_per_gpu=8,
+    shuffle=False,
+    drop_last=False
 )
 
 optimizer = dict(
@@ -371,13 +388,14 @@ lr_config = dict(
 
 runner = dict(type='EpochBasedRunner', max_epochs=1)
 
-find_unused_parameters = True
+find_unused_parameters = False
 
+# -------- 评测：保留 bbox mAP，并用 mAP 存最优 -------- #
 evaluation = dict(
     interval=1,
     pipeline=test_pipeline,
-    metric=['occupancy','bbox'],
-    save_best='SSC_fine_mean',
+    save_best='mAP',
+    key_indicator='mAP',
     rule='greater'
 )
 

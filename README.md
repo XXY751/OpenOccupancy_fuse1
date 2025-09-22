@@ -1,9 +1,18 @@
+
+
 cd autodl-tmp/OpenOccupancy_fuse
 conda activate occ
 
+bash run.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py 4
 
 
-bash run.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py 1
+
+
+bash run_eval.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py ./work_dirs/Multimodal-TWO_2025-08-24_16-34/epoch_1.pth 1 --show --show-dir /visualization-2
+
+
+autodl-tmp/OpenOccupancy_fuse/work_dirs/Multimodal-TWO_2025-08-24_16-34/epoch_1.pth
+
 
 bash run.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_CenterHead.py 1
 
