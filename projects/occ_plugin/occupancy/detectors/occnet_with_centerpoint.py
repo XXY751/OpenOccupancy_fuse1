@@ -306,9 +306,13 @@ class OCCNetFusion(MVXTwoStageDetector):
                 pred_f, gt_occ, eval_type='SC', visible_mask=visible_mask)
             SSC_metric_fine, _ = self.evaluation_semantic(
                 pred_f, gt_occ, eval_type='SSC', visible_mask=visible_mask)
-
-        # ========= 检测分支（CenterPoint） =========
-        det_out = None
+# ========= 检测分支（CenterPoint） =========
+        # 默认初始化一个空的、格式正确的检测结果，以防止后续评估脚本出错
+        det_out = {
+            'boxes_3d': LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9),
+            'scores_3d': torch.zeros((0,), dtype=torch.float32),
+            'labels_3d': torch.zeros((0,), dtype=torch.long)
+        }
         if hasattr(self, 'det_bbox_head') and (self.det_bbox_head is not None):
             self._patch_centerhead_test_cfg()
 
@@ -353,8 +357,10 @@ class OCCNetFusion(MVXTwoStageDetector):
                         dim = boxes_3d.shape[-1]
                         box_dim = 9 if dim >= 9 else 7
                         boxes_3d = LiDARInstance3DBoxes(boxes_3d[:, :box_dim].contiguous(), box_dim=box_dim)
-
-                det_out = dict(boxes_3d=boxes_3d, scores_3d=scores_3d, labels_3d=labels_3d)
+                
+                # 只有在成功解析出结果时才覆盖默认的空结果
+                if boxes_3d is not None and scores_3d is not None and labels_3d is not None:
+                    det_out = dict(boxes_3d=boxes_3d, scores_3d=scores_3d, labels_3d=labels_3d)
         # ========================================
 
         test_output = {
@@ -414,7 +420,7 @@ class OCCNetFusion(MVXTwoStageDetector):
 class OCCNetFusionWithCenter(OCCNetFusion):
     def __init__(self,
                  det_bbox_head=None,
-                 allow_no_det_label=True,
+                 allow_no_det_label=False,
                  det_bev_reduce='max',   # 'max' or 'mean'
                  **kwargs):
         super().__init__(**kwargs)

@@ -211,3 +211,19 @@ def nb_process_label(processed_label, sorted_label_voxel_pair):
     processed_label[cur_sear_ind[0], cur_sear_ind[1], cur_sear_ind[2]] = np.argmax(counter)
     
     return processed_label
+
+
+
+# In projects/occ_plugin/datasets/pipelines/loading.py
+from mmdet.datasets.builder import PIPELINES
+
+@PIPELINES.register_module()
+class TakeFirstNSamples:
+    def __init__(self, num_samples):
+        self.num_samples = num_samples
+
+    def __call__(self, results):
+        if 'img_info' in results: # Or however your pipeline stores the sample index
+             if results['img_info']['sample_idx'] >= self.num_samples:
+                 return None
+        return results

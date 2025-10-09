@@ -213,10 +213,13 @@ def _as_instance_boxes(x, box_type='LiDAR'):
         return CameraInstance3DBoxes(tensor)
     else:
         return LiDARInstance3DBoxes(tensor)
-
+# 位于 projects/occ_plugin/core/evaluation/eval_hooks.py 文件
 
 def _sanitize_detection_results(results, dataset):
-    """把 pts_bbox 的 None 或 ndarray/tensor/list 统一转为合法的 *Instance3DBoxes，并补齐分数/标签。"""
+    """
+    把 pts_bbox 的 None 或 ndarray/tensor/list 统一转为合法的 *Instance3DBoxes，
+    并补齐分数/标签。这个版本增加了更强的鲁棒性检查。
+    """
     box_type = _ensure_dataset_box_type(dataset)
 
     if not isinstance(results, (list, tuple)):
@@ -224,22 +227,30 @@ def _sanitize_detection_results(results, dataset):
         return results
 
     for i, r in enumerate(results):
-        if not isinstance(r, dict):
-            continue
-        if 'pts_bbox' not in r:
-            continue
-        pb = r['pts_bbox']
-        if pb is None or not isinstance(pb, dict):
-            boxes = _as_instance_boxes(None, box_type)
-            scores = torch.zeros((0,), dtype=torch.float32)
-            labels = torch.zeros((0,), dtype=torch.long)
-            results[i]['pts_bbox'] = dict(boxes_3d=boxes, scores_3d=scores, labels_3d=labels)
+        # 强制创建一个空的、格式正确的 pts_bbox，以防万一
+        empty_pts_bbox = dict(
+            boxes_3d=_as_instance_boxes(None, box_type),
+            scores_3d=torch.zeros((0,), dtype=torch.float32),
+            labels_3d=torch.zeros((0,), dtype=torch.long)
+        )
+
+        if not isinstance(r, dict) or 'pts_bbox' not in r or r['pts_bbox'] is None or not isinstance(r['pts_bbox'], dict):
+            # 如果样本结果本身就有问题，或者没有 'pts_bbox'，直接用标准空结果替换
+            results[i] = {'pts_bbox': empty_pts_bbox}
             continue
 
+        pb = r['pts_bbox']
+
+        # 检查核心内容是否有效
         boxes_3d = pb.get('boxes_3d', None)
         scores_3d = pb.get('scores_3d', None)
         labels_3d = pb.get('labels_3d', None)
 
+        if boxes_3d is None:
+            # 如果 boxes_3d 是 None，则整个检测结果都应视为空
+            results[i]['pts_bbox'] = empty_pts_bbox
+            continue
+            
         # 1) 统一 boxes_3d 为 Instance3DBoxes
         boxes_3d = _as_instance_boxes(boxes_3d, box_type)
 
@@ -252,8 +263,10 @@ def _sanitize_detection_results(results, dataset):
             scores_3d = torch.from_numpy(scores_3d.astype(np.float32)).reshape(-1)
         elif torch.is_tensor(scores_3d):
             scores_3d = scores_3d.to(torch.float32).reshape(-1)
-        else:
+        else: # 对于无法识别的类型，强制置空
             scores_3d = torch.zeros((N,), dtype=torch.float32)
+        
+        # 如果长度不匹配，也强制置空（这是一个强力保护）
         if scores_3d.numel() != N:
             scores_3d = torch.zeros((N,), dtype=torch.float32)
 
@@ -263,8 +276,10 @@ def _sanitize_detection_results(results, dataset):
             labels_3d = torch.from_numpy(labels_3d.astype(np.int64)).reshape(-1)
         elif torch.is_tensor(labels_3d):
             labels_3d = labels_3d.to(torch.long).reshape(-1)
-        else:
+        else: # 对于无法识别的类型，强制置空
             labels_3d = torch.zeros((N,), dtype=torch.long)
+            
+        # 如果长度不匹配，也强制置空
         if labels_3d.numel() != N:
             labels_3d = torch.zeros((N,), dtype=torch.long)
 
@@ -273,7 +288,6 @@ def _sanitize_detection_results(results, dataset):
         results[i]['pts_bbox']['labels_3d'] = labels_3d
 
     return results
-
 
 # ================= Hook 实现 =================
 class OccEvalHook(BaseEvalHook):
