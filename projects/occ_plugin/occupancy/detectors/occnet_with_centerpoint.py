@@ -182,20 +182,48 @@ class OCCNetFusion(MVXTwoStageDetector):
             )
 
         return x['x'], pts_metas
-
+    
+    # ******** START: THIS IS THE FINAL CORRECTED METHOD ********
     def extract_img_feat(self, img, img_metas):
-        B, N, C, H, W = img.shape
-        img = img.view(B * N, C, H, W)
-
-        img_feats = self.img_backbone(img)
-        if self.with_img_neck:
-            img_feats = self.img_neck(img_feats)
-            if isinstance(img_feats, (list, tuple)):
-                img_feats = img_feats[0]
-        _, output_dim, output_H, output_W = img_feats.shape
-        img_feats = img_feats.view(B, N, output_dim, output_H, output_W)
-        return [img_feats]
-
+        """Extract features of images."""
+        
+        # 1. Handle input tensor shape
+        if self.with_img_backbone and img.dim() == 5:
+            B, N, C, H, W = img.shape
+            img = img.view(B * N, C, H, W)
+        else:
+            # Fallback for cases where img might be a list or already flattened
+            if isinstance(img, list):
+                img = torch.stack(img, dim=0)
+            if img.dim() == 5:
+                B, N, C, H, W = img.shape
+                img = img.view(B * N, C, H, W)
+            else: # Already a 4D tensor
+                B, C, H, W = img.shape
+                N = self.num_cams if hasattr(self, 'num_cams') else 1
+        
+        # 2. Extract features
+        if self.with_img_backbone and self.with_img_neck:
+            x = self.img_backbone(img)
+            x = self.img_neck(x)
+        else:
+            x = None
+        
+        # 3. Reshape features back to 5D
+        if x is not None:
+            # The neck (FPN) returns a tuple of feature maps
+            x_reshaped = []
+            for feat_map in x:
+                # feat_map is (B*N, C, H, W)
+                _bs, _c, _h, _w = feat_map.shape
+                # Reshape back to (B, N, C, H, W)
+                x_reshaped.append(feat_map.view(B, N, _c, _h, _w))
+            # Return a tuple of 5D tensors
+            x = tuple(x_reshaped)
+            
+        return x
+    # ******** END: FINAL METHOD CORRECTION ********
+    
     def extract_feat(self, pts, img, img_metas):
         img_feats = self.extract_img_feat(img[0], img_metas)
         pts_feats, pts_metas = self.extract_pts_feat(pts)
@@ -204,8 +232,11 @@ class OCCNetFusion(MVXTwoStageDetector):
         if self.record_time:
             torch.cuda.synchronize()
             t0 = time.time()
+        
+        # The FPN neck returns a tuple of feature maps, we use the first one for fusion.
         bev_feats = self.occ_fuser(img_feats[0], pts_feats, pts_metas, transforms)
         self.bev_feat = bev_feats
+        
         if self.record_time:
             torch.cuda.synchronize()
             t1 = time.time()
@@ -214,11 +245,13 @@ class OCCNetFusion(MVXTwoStageDetector):
         voxel_feats_enc = self.occ_encoder(bev_feats)  # 3D encoder for occupancy
         if not isinstance(voxel_feats_enc, list):
             voxel_feats_enc = [voxel_feats_enc]
+        
         if self.record_time:
             torch.cuda.synchronize()
             t2 = time.time()
             self.time_stats['occ_encoder'].append(t2 - t1)
 
+        # Pass the full tuple of 5D image features
         return (voxel_feats_enc, img_feats, pts_feats)
 
     @force_fp32(apply_to=('voxel_feats',))
@@ -306,8 +339,7 @@ class OCCNetFusion(MVXTwoStageDetector):
                 pred_f, gt_occ, eval_type='SC', visible_mask=visible_mask)
             SSC_metric_fine, _ = self.evaluation_semantic(
                 pred_f, gt_occ, eval_type='SSC', visible_mask=visible_mask)
-# ========= 检测分支（CenterPoint） =========
-        # 默认初始化一个空的、格式正确的检测结果，以防止后续评估脚本出错
+        
         det_out = {
             'boxes_3d': LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9),
             'scores_3d': torch.zeros((0,), dtype=torch.float32),
@@ -316,16 +348,13 @@ class OCCNetFusion(MVXTwoStageDetector):
         if hasattr(self, 'det_bbox_head') and (self.det_bbox_head is not None):
             self._patch_centerhead_test_cfg()
 
-            # 3D -> 2D BEV
             x2d = self._bev3d_to_2d(self.bev_feat)
             xlist = [x2d] if not isinstance(x2d, (list, tuple)) else x2d
             preds_dicts = self.det_bbox_head(xlist)
 
-            # coder 维度兜底：这套预测显式包含速度 -> 9 维
             if hasattr(self.det_bbox_head, 'bbox_coder') and hasattr(self.det_bbox_head.bbox_coder, 'code_size'):
                 self.det_bbox_head.bbox_coder.code_size = 9
 
-            # img_metas：必须提供 box_type_3d / box_mode_3d
             metas_fix = []
             for m in img_metas:
                 m = dict(m)
@@ -349,7 +378,6 @@ class OCCNetFusion(MVXTwoStageDetector):
                 else:
                     boxes_3d = scores_3d = labels_3d = None
 
-                # 兜底：若返回的是裸 tensor，按 7/9 维自适应构造
                 if isinstance(boxes_3d, torch.Tensor):
                     if boxes_3d.numel() == 0:
                         boxes_3d = LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9)
@@ -358,10 +386,8 @@ class OCCNetFusion(MVXTwoStageDetector):
                         box_dim = 9 if dim >= 9 else 7
                         boxes_3d = LiDARInstance3DBoxes(boxes_3d[:, :box_dim].contiguous(), box_dim=box_dim)
                 
-                # 只有在成功解析出结果时才覆盖默认的空结果
                 if boxes_3d is not None and scores_3d is not None and labels_3d is not None:
                     det_out = dict(boxes_3d=boxes_3d, scores_3d=scores_3d, labels_3d=labels_3d)
-        # ========================================
 
         test_output = {
             'SC_metric': SC_metric,
@@ -372,8 +398,8 @@ class OCCNetFusion(MVXTwoStageDetector):
         if SSC_metric_fine is not None:
             test_output['SSC_metric_fine'] = SSC_metric_fine
         if det_out is not None:
-            test_output['pts_bbox'] = det_out  # 供 eval/eval_hook 读取计算 mAP
-        return test_output
+            test_output['pts_bbox'] = det_out
+        return [test_output]
 
     def evaluation_semantic(self, pred, gt, eval_type, visible_mask=None):
         _, H, W, D = gt.shape
@@ -421,14 +447,13 @@ class OCCNetFusionWithCenter(OCCNetFusion):
     def __init__(self,
                  det_bbox_head=None,
                  allow_no_det_label=False,
-                 det_bev_reduce='max',   # 'max' or 'mean'
+                 det_bev_reduce='max',  # 'max' or 'mean'
                  **kwargs):
         super().__init__(**kwargs)
         self.allow_no_det_label = allow_no_det_label
         self.det_bev_reduce = det_bev_reduce
         self.det_bbox_head = build_head(det_bbox_head) if det_bbox_head is not None else None
 
-    # ------- test_cfg patch / fallback -------
     def _patch_centerhead_test_cfg(self):
         if self.det_bbox_head is None:
             return
@@ -437,7 +462,6 @@ class OCCNetFusionWithCenter(OCCNetFusion):
             self.det_bbox_head.test_cfg = {}
             cfg = self.det_bbox_head.test_cfg
 
-        # num tasks for min_radius
         num_tasks = 1
         if hasattr(self.det_bbox_head, 'class_names'):
             if isinstance(self.det_bbox_head.class_names, (list, tuple)):
@@ -483,7 +507,6 @@ class OCCNetFusionWithCenter(OCCNetFusion):
             raise RuntimeError(f'Unexpected bev_feat dim {x5d.dim()}, expect 4 or 5.')
         if self.det_bev_reduce == 'mean':
             return x5d.mean(dim=-1)
-        # default: max
         return torch.amax(x5d, dim=-1)
 
     def _maybe_det_loss(self, img_metas, gt_bboxes_3d, gt_labels_3d):
@@ -566,7 +589,6 @@ class OCCNetFusionWithCenter(OCCNetFusion):
 
         return raw
 
-    # ========= training: consume img_inputs directly =========
     def forward_train(self,
                       points=None,
                       img_metas=None,
@@ -582,7 +604,6 @@ class OCCNetFusionWithCenter(OCCNetFusion):
         losses = dict()
         transform = img_inputs[1:8] if img_inputs is not None else None
 
-        # Occupancy branch
         occ_losses = self.forward_pts_train(
             voxel_feats,
             gt_occ,
@@ -595,7 +616,6 @@ class OCCNetFusionWithCenter(OCCNetFusion):
         )
         losses.update(occ_losses)
 
-        # CenterPoint detection branch
         det_raw = self._maybe_det_loss(img_metas, gt_bboxes_3d, gt_labels_3d)
         if det_raw:
             losses.update(det_raw)
@@ -619,5 +639,5 @@ def fast_hist(pred, label, max_label=18):
     pred = copy.deepcopy(pred.flatten())
     label = copy.deepcopy(label.flatten())
     bin_count = np.bincount(max_label * label.astype(int) + pred,
-                            minlength=max_label ** 2)
+                             minlength=max_label ** 2)
     return bin_count[:max_label ** 2].reshape(max_label, max_label)

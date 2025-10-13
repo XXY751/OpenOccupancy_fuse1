@@ -1,3 +1,5 @@
+# projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py (已修复)
+
 from datetime import datetime
 
 opencv_num_threads = 0
@@ -220,7 +222,7 @@ model = dict(
             out_size_factor=out_size_factor,
             voxel_size=voxel_size,
             pc_range=point_cloud_range,
-            min_radius=[2]  # 注意：按 task 列表写
+            min_radius=[2]
         )
     ),
 
@@ -232,6 +234,7 @@ bda_aug_conf = dict(
     flip_dx_ratio=0.5, flip_dy_ratio=0.5
 )
 
+# --- 训练流水线 ---
 train_pipeline = [
     dict(type='LoadPointsFromFile', coord_type='LIDAR', load_dim=5, use_dim=5),
     dict(type='LoadPointsFromMultiSweeps', sweeps_num=10, pad_empty_sweeps=True),
@@ -269,13 +272,14 @@ train_pipeline = [
     dict(type='Collect3D', keys=['img_inputs', 'gt_occ', 'points', 'gt_bboxes_3d', 'gt_labels_3d'])
 ]
 
-# ---------------------- 验证/测试流水线：补齐检测标签 ---------------------- #
+# --- 验证/测试流水线 (已修复) ---
 test_pipeline = [
     dict(type='LoadPointsFromFile', coord_type='LIDAR', load_dim=5, use_dim=5),
     dict(type='LoadPointsFromMultiSweeps', sweeps_num=10, pad_empty_sweeps=True),
     dict(
         type='LoadMultiViewImageFromFiles_BEVDet',
         data_config=data_config,
+        is_train=False, # is_train=False
         sequential=False,
         aligned=True,
         trans_only=False,
@@ -283,32 +287,12 @@ test_pipeline = [
         img_norm_cfg=None,
         mmlabnorm=True
     ),
-    dict(
-        type='LoadAnnotationsBEVDepth',
-        bda_aug_conf=bda_aug_conf,
-        classes=class_names,
-        input_modality=input_modality,
-        is_train=False
-    ),
-    dict(
-        type='LoadOccupancy',
-        occ_path=occ_path,
-        use_semantic=True,
-        to_float32=True,
-        grid_size=occ_size,
-        pc_range=point_cloud_range,
-        use_vel=False,
-        unoccupied=empty_idx,
-        cal_visible=visible_mask
-    ),
-    dict(type='PrepareDetAnnotations', allow_missing=True),
+    # ******** 移除所有标注加载步骤 ********
+    
     dict(type='OccDefaultFormatBundle3D', class_names=class_names, with_label=False),
     dict(
         type='Collect3D',
-        keys=[
-            'img_inputs', 'gt_occ', 'points',
-            'gt_bboxes_3d', 'gt_labels_3d'
-        ],
+        keys=['img_inputs', 'points'], # <-- 只收集模型输入所需的数据
         meta_keys=['pc_range','occ_size','scene_token','lidar_token']
     )
 ]
@@ -327,6 +311,7 @@ train_dataset = dict(
     pc_range=point_cloud_range,
     box_type_3d='LiDAR'
 )
+
 test_dataset = dict(
     type=dataset_type,
     data_root=data_root,
@@ -340,13 +325,12 @@ test_dataset = dict(
     box_type_3d='LiDAR'
 )
 
-# ---------------------- 关键：不丢尾批 + 验证/测试不打乱 ---------------------- #
 data = dict(
     samples_per_gpu=1,
     workers_per_gpu=8,
     persistent_workers=True,
     pin_memory=True,
-    drop_last=False,  # 训练/验证/测试统一不丢批，避免多卡条数不一致
+    drop_last=False,
     train=train_dataset,
     val=test_dataset,
     test=test_dataset,
@@ -354,7 +338,6 @@ data = dict(
     nonshuffler_sampler=dict(type='DistributedSampler')
 )
 
-# 单独明确 val/test dataloader（不同版本 MMDet/3D 的推荐写法）
 val_dataloader = dict(
     samples_per_gpu=1,
     workers_per_gpu=8,
@@ -390,10 +373,11 @@ runner = dict(type='EpochBasedRunner', max_epochs=1)
 
 find_unused_parameters = False
 
-# -------- 评测：保留 bbox mAP，并用 mAP 存最优 -------- #
+# 因为评估时流水线不加载真值，所以这里的 pipeline 需要是 test_pipeline
+# evaluation 字典本身会在 mmdet 内部调用数据集的 evaluate 函数，届时会自动加载真值进行比较
 evaluation = dict(
     interval=1,
-    pipeline=test_pipeline,
+    pipeline=test_pipeline, # <-- 确保这里也使用干净的 test_pipeline
     save_best='mAP',
     key_indicator='mAP',
     rule='greater'

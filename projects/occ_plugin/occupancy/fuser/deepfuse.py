@@ -67,15 +67,22 @@ class DeepFuser(nn.Module):
         """_summary_
 
         Args:
-            img_feats (torch.Tensor): [num_cam, C, CH, CW] ? B
+            img_feats (torch.Tensor): [B * num_cam, C, H, W]
             pts_feats (torch.Tensor): [B, C, PW, PH, D]
             pts_metas (dict)
             transforms (tuple):
                 - rots [B, num_cam, 3, 3]
                 ...
         """
-        stop = 1
         rots, trans, intrins, post_rots, post_trans, bda_mat, img_shape = transforms
+        
+        # ******** START: THIS IS THE FIX ********
+        # Reshape the flattened image features back to (B, N, C, H, W)
+        B, N = rots.shape[:2]
+        C, H, W = self.in_channels, img_feats.shape[-2], img_feats.shape[-1]
+        img_feats = img_feats.view(B, N, C, H, W)
+        # ******** END: FIX ********
+
         img_H, img_W = img_shape
         batch_size = pts_feats.shape[0]
         batch_cnt = pts_feats.new_zeros(batch_size).int()  
@@ -104,7 +111,10 @@ class DeepFuser(nn.Module):
             batch_transform = (batch_rots, batch_trans, batch_intrins, batch_post_rots, batch_post_trans, batch_bda_mat, batch_img_H, batch_img_W)
             num_cam = batch_rots.shape[1]
             img_uv, mask = self.points_to_pixel(pts, batch_transform)
+            
+            # `img_feats[b]` is now (N, C, H, W), which is a 4D tensor as expected by grid_sample
             sampled_feat = F.grid_sample(img_feats[b].contiguous(), img_uv.contiguous(), align_corners=True, mode='bilinear', padding_mode='zeros')
+            
             sampled_feat = sampled_feat.squeeze(-1).permute(2, 0, 1)
             sampled_feat = sampled_feat.view(num_voxels, max_points, num_cam, self.in_channels)
             mask = mask.permute(1, 0, 2).view(num_voxels, max_points, num_cam, 1)

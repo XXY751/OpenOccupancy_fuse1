@@ -203,24 +203,38 @@ class NuscOCCDataset(NuScenesDataset):
             
         return input_dict
 
+
     def __getitem__(self, idx):
         if self.test_mode:
+            # --- 评估模式 ---
+            # 直接准备并返回测试数据，不做任何多余的真值处理
             data = self.prepare_test_data(idx)
+            # 确保即使是测试模式，也有一个空的 GT 占位符，以防后续代码意外访问
+            gt_b = LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9)
+            gt_l = torch.zeros((0,), dtype=torch.long)
+            data = _wrap_gt_into_results(data, gt_b, gt_l)
+            data = _sanitize_boxes_anywhere(data)
+            return data
+
         else:
+            # --- 训练模式 (保持原有逻辑) ---
             data = self.prepare_train_data(idx)
             if data is None:
                 # 随机选择另一个样本来避免数据加载失败
                 new_idx = self._rand_another(idx)
                 return self.__getitem__(new_idx)
-        
-        # 确保 GT boxes 被正确包装
-        gt_b, gt_l = _pick_gt(data)
-        if gt_b is None:
-            gt_b = LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9)
-            gt_l = torch.zeros((0,), dtype=torch.long)
-        data = _wrap_gt_into_results(data, gt_b, gt_l)
-        data = _sanitize_boxes_anywhere(data)
-        return data
+            
+            # 确保 GT boxes 被正确包装
+            gt_b, gt_l = _pick_gt(data)
+            if gt_b is None:
+                gt_b = LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9)
+                gt_l = torch.zeros((0,), dtype=torch.long)
+            data = _wrap_gt_into_results(data, gt_b, gt_l)
+            data = _sanitize_boxes_anywhere(data)
+            return data
+
+
+
 
     def prepare_train_data(self, index):
         input_dict = self.get_data_info(index)
