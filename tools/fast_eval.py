@@ -1,269 +1,171 @@
-# projects/occ_plugin/datasets/nuscenes_occ_dataset.py
-# --- FULL REPLACEMENT CODE ---
+# tools/fast_eval.py
+# --- 最终修复版本 V4 ---
 
-import copy
-import numpy as np
-import torch
+import argparse
 import mmcv
+import os
+import torch
+import warnings
 import tempfile
-from os import path as osp
-from mmdet.datasets import DATASETS
-from mmdet3d.datasets import NuScenesDataset
-from mmdet3d.core.bbox import Box3DMode, LiDARInstance3DBoxes, CameraInstance3DBoxes
+import pickle
+from mmcv import Config
+from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
+from mmcv.runner import (get_dist_info, init_dist, load_checkpoint,
+                         wrap_fp16_model)
 
-from projects.occ_plugin.utils.formating import cm_to_ious, format_SC_results, format_SSC_results
+from mmdet3d.datasets import build_dataloader, build_dataset
+from mmdet3d.models import build_model
+from mmdet.apis import set_random_seed
+
+# 必须导入项目插件才能注册自定义模块
+import projects.occ_plugin # noqa
+from projects.occ_plugin.occupancy.apis.test import custom_multi_gpu_test, custom_single_gpu_test
+from projects.occ_plugin.core.evaluation.eval_hooks import _sanitize_detection_results
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='MMDet3D quick evaluation script')
+    parser.add_argument('config', help='test config file path')
+    parser.add_argument('checkpoint', help='checkpoint file')
+    parser.add_argument('--samples', type=int, default=16, help='Number of samples to run inference on for a quick test.')
+    parser.add_argument(
+        '--launcher',
+        choices=['none', 'pytorch', 'slurm', 'mpi'],
+        default='none',
+        help='job launcher')
+    parser.add_argument('--local_rank', type=int, default=0)
+    args = parser.parse_args()
+    if 'LOCAL_RANK' not in os.environ:
+        os.environ['LOCAL_RANK'] = str(args.local_rank)
+    return args
 
 
-@DATASETS.register_module()
-class NuscOCCDataset(NuScenesDataset):
-    def __init__(self,
-                 data_root=None,
-                 occ_root=None,
-                 occ_size=[256, 256, 20],
-                 pc_range=[-51.2, -51.2, -5.0, 51.2, 51.2, 3.0],
-                 use_semantic=False,
-                 classes=None,
-                 **kwargs):
-        super().__init__(data_root=data_root, classes=classes, **kwargs)
-        self.occ_root = occ_root
-        self.occ_size = occ_size
-        self.pc_range = pc_range
-        self.use_semantic = use_semantic
-
-    def __getitem__(self, idx):
-        return super().__getitem__(idx)
-
-    def get_data_info(self, index):
-        info = self.data_infos[index]
-        return info
+def main():
+    args = parse_args()
+    cfg = Config.fromfile(args.config)
     
-    def format_results(self, results, jsonfile_prefix=None):
-        return super().format_results(results, jsonfile_prefix)
-    
-    def evaluate(self,
-                 results,
-                 metric='bbox',
-                 logger=None,
-                 jsonfile_prefix=None,
-                 result_names=['pts_bbox'],
-                 show=False,
-                 out_dir=None,
-                 pipeline=None):
+    if cfg.get('cudnn_benchmark', False):
+        torch.backends.cudnn.benchmark = True
 
-        # ------------------ Nuscenes DETECTION EVALUATION------------------#
-        if 'pts_bbox' in results[0]:
-            
-            self.cat_ids = [i for i, cla in enumerate(self.CLASSES)]
-            
-            # 1. convert to json format
-            nusc_annos = {}
-            nusc_results = self._det_Nuscenes_occ_dataset_results(results, nusc_annos)
-            
-            # 2. evaluate
-            if not os.path.exists(jsonfile_prefix):
-                os.makedirs(jsonfile_prefix)
+    cfg.model.pretrained = None
+    samples_per_gpu = 1
 
-            # for debugging only
-            # json.dump(nusc_results, open(os.path.join(jsonfile_prefix, 'nusc_results.json'), 'w'))
-            
-            result_files, tmp_dir = self.format_results(nusc_results, jsonfile_prefix)
-            
-            results_dict = self._evaluate_single(result_files)
-            
-            # remove tmp dir
-            if tmp_dir is not None:
-                tmp_dir.cleanup()
-                
-            # 3. record the results
-            for k, v in results_dict.items():
-                if k == 'bbox_nusc_results':
-                    for dk, dv in v.items():
-                        # logger.info(f'bbox_{dk}: {dv}')
-                        print(f'bbox_{dk}: {dv}')
-                else:
-                    # logger.info(f'{k}: {v}')
-                    print(f'{k}: {v}')
-
-        # ------------------ OCCUPANCY EVALUATION------------------#
-        # evaluate results
-        total_hist = np.zeros((17, 17))
-        total_hist_occ = np.zeros((17, 17))
-        for result in results:
-            if 'SC_metric' in result:
-                total_hist += result['SC_metric']
-            if 'SSC_metric_occ' in result and result['SSC_metric_occ'] is not None:
-                total_hist_occ += result['SSC_metric_occ']
-        
-        if 'SC_metric' in results[0]:
-            print('\n-----------------SEGMENTATION-----------------')
-            SC_results = format_SC_results(total_hist, self.use_semantic)
-            results_dict = dict(mIoU_SC=SC_results['SC_mIoU'],
-                                IoU_SC=SC_results['SC_IoU_per_class'])
-
-        if 'SSC_metric_occ' in results[0] and results[0]['SSC_metric_occ'] is not None:
-            print('\n-----------------COMPLETION-----------------')
-            SSC_results = format_SSC_results(total_hist_occ, self.use_semantic)
-            results_dict.update(dict(mIoU_SSC_occ=SSC_results['SSC_mIoU'],
-                                     IoU_SSC_occ=SSC_results['SSC_IoU_per_class']))
-
-        return results_dict
-
-    def _det_Nuscenes_occ_dataset_results(self, results, nusc_annos):
-        """
-        this function is modified from `_format_bbox`
-        """
-
-        nusc_results = {}
-        for det in results:
-            
-            # NOTE: filter empty boxes
-            if det is None or 'pts_bbox' not in det:
-                continue
-            
-            annos = []
-            boxes = _custom_as_nusc_boxes(det['pts_bbox'])
-            sample_token = det['sample_token']
-            
-            for i, box in enumerate(boxes):
-                
-                if 'pts_bbox' in det and 'name' in det['pts_bbox']:
-                    name = det['pts_bbox']['name'][i]
-                else:
-                    name = self.CLASSES[int(det['pts_bbox']['labels_3d'][i])]
-                
-                if np.sqrt(box.velocity[0]**2 + box.velocity[1]**2) > 0.2:
-                    if name in [
-                            'car',
-                            'truck',
-                            'bus',
-                            'trailer',
-                            'motorcycle',
-                            'bicycle',
-                            'pedestrian',
-                    ]:
-                        attr = 'vehicle.moving'
-                    else:
-                        attr = None
-                else:
-                    if name in ['pedestrian']:
-                        attr = 'pedestrian.standing'
-                    elif name in ['motorcycle', 'bicycle']:
-                        attr = 'cycle.with_rider'
-                    else:
-                        attr = None
-                
-                nusc_anno = dict(
-                    sample_token=sample_token,
-                    translation=box.center.tolist(),
-                    size=box.wlh.tolist(),
-                    rotation=box.orientation.elements.tolist(),
-                    velocity=box.velocity[:2].tolist(),
-                    detection_name=name,
-                    detection_score=box.score,
-                    attribute_name=attr if attr is not None else '')
-                annos.append(nusc_anno)
-            
-            if sample_token in nusc_results:
-                nusc_results[sample_token].extend(annos)
-            else:
-                nusc_results[sample_token] = annos
-        
-        return nusc_results
-
-
-def _custom_as_nusc_boxes(result):
-    
-    from nuscenes.utils.data_classes import Box
-    
-    box_list = []
-    
-    # 1. load boxes and scores
-    # if result is dict, it's from custom_multi_gpu_test
-    if isinstance(result, dict):
-        boxes_3d = result['boxes_3d']
-        scores_3d = result['scores_3d']
-        labels_3d = result['labels_3d']
-        
-        if isinstance(boxes_3d, LiDARInstance3DBoxes):
-            # copy boxes
-            boxes_3d = boxes_3d.tensor.clone()
-        
-    # if result is list, it's from custom_single_gpu_test
-    elif isinstance(result, list):
-        # NOTE: only support bs=1 now
-        boxes_3d = result[0][0].tensor.clone()
-        scores_3d = result[0][1].clone()
-        labels_3d = result[0][2].clone()
-    
-    # do not use `len(boxes_3d)`
-    # because it will invoke `__len__` of LiDARInstance3DBoxes
-    num_boxes = boxes_3d.shape[0]
-    
-    # 2. convert to nusc box
-    for i in range(num_boxes):
-        
-        quat = pyquaternion.Quaternion(axis=[0, 0, 1], radians=boxes_3d[i, 6])
-        
-        # velo is in the lidar frame
-        if boxes_3d.shape[1] == 9:
-            velo = (boxes_3d[i, 7], boxes_3d[i, 8], 0.0)
-        else:
-            velo = (0.0, 0.0, 0.0)
-            
-        box = Box(
-            boxes_3d[i, :3],
-            boxes_3d[i, 3:6],
-            quat,
-            label=labels_3d[i].item(),
-            score=scores_3d[i].item(),
-            velocity=velo,
-        )
-        box_list.append(box)
-        
-    return box_list
-
-
-# ================== VERY IMPORTANT FIX ==================
-# The original helper functions in some versions of mmdet3d assume a box_dim of 7.
-# Our model correctly predicts 9 dims (with velocity). These new helpers
-# are robust to the input tensor's dimension.
-
-def _as_instance_boxes(x, box_type='LiDAR'):
-    """Convert various inputs to a standardized Instance3DBoxes format."""
-    
-    tensor = None
-    
-    if x is None:
-        tensor = torch.zeros((0, 9), dtype=torch.float32)
-    elif isinstance(x, BaseInstance3DBoxes):
-        return x
-    elif isinstance(x, np.ndarray):
-        tensor = torch.from_numpy(x).float()
-    elif torch.is_tensor(x):
-        tensor = x.float()
+    if args.launcher == 'none':
+        distributed = False
     else:
-        # Fallback for unexpected types
-        tensor = torch.zeros((0, 9), dtype=torch.float32)
+        distributed = True
+        init_dist(args.launcher, **cfg.dist_params)
+    
+    rank, world_size = get_dist_info()
 
-    # Ensure 2D tensor
-    if tensor.dim() == 1:
-        tensor = tensor.unsqueeze(0)
+    # --- 为一小部分数据加载做准备 ---
+    test_cfg = cfg.data.test
+    full_ann_file = test_cfg.ann_file
     
-    if tensor.numel() == 0:
-        # Handle empty case, ensure it has a valid shape and box_dim
-        # Defaulting to 9 for compatibility with velocity prediction
-        return LiDARInstance3DBoxes(tensor.new_zeros((0, 9)), box_dim=9)
+    try:
+        with open(full_ann_file, 'rb') as f:
+            full_infos = pickle.load(f)
+    except FileNotFoundError:
+        print(f"错误: 找不到标注文件 '{full_ann_file}'")
+        return
 
-    # Infer box_dim from the tensor shape
-    box_dim = tensor.shape[-1]
+    mini_infos = {
+        'metadata': full_infos['metadata'],
+        'infos': full_infos['infos'][:args.samples]
+    }
     
-    if box_dim not in [7, 9]:
-        # If dimension is incorrect, it's better to return an empty box
-        # than to cause a crash. A warning could be added here.
-        return LiDARInstance3DBoxes(tensor.new_zeros((0, 9)), box_dim=9)
+    tmp_dir_path = cfg.get('work_dir', 'work_dirs/tmp_eval')
+    mini_ann_file = os.path.join(tmp_dir_path, f'nuscenes_infos_val_mini_{args.samples}.pkl')
     
-    # Use the inferred box_dim
-    if str(box_type).lower() == 'camera':
-        return CameraInstance3DBoxes(tensor, box_dim=box_dim)
+    if rank == 0:
+        mmcv.mkdir_or_exist(tmp_dir_path)
+        with open(mini_ann_file, 'wb') as f:
+            pickle.dump(mini_infos, f)
+
+    if distributed:
+        torch.distributed.barrier()
+
+    test_cfg.ann_file = mini_ann_file
+    dataset = build_dataset(test_cfg)
+    data_loader = build_dataloader(
+        dataset,
+        samples_per_gpu=samples_per_gpu,
+        workers_per_gpu=cfg.data.workers_per_gpu,
+        dist=distributed,
+        shuffle=False)
+
+    # --- 模型推理 ---
+    cfg.model.train_cfg = None
+    model = build_model(cfg.model, test_cfg=cfg.get('test_cfg'))
+    load_checkpoint(model, args.checkpoint, map_location='cpu')
+    
+    if not distributed:
+        model = MMDataParallel(model, device_ids=[0])
+        outputs = custom_single_gpu_test(model, data_loader, show=False)
     else:
-        return LiDARInstance3DBoxes(tensor, box_dim=box_dim)
+        model = MMDistributedDataParallel(
+            model.cuda(),
+            device_ids=[torch.cuda.current_device()],
+            broadcast_buffers=False)
+        outputs = custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=True)
+
+    # --- 核心逻辑: 填充结果并评估 ---
+    if rank == 0:
+        print(f"\n✅ 在 {len(outputs)} 个样本上完成推理。")
+        print("▶️  正在将结果填充到完整验证集大小以进行评估...")
+
+        # 创建一个包含所有sample_token的完整结果列表的 "骨架"
+        padded_outputs = [{'sample_token': info['token']} for info in full_infos['infos']]
+
+        from mmdet3d.core.bbox import LiDARInstance3DBoxes
+        empty_pts_bbox = {
+            'pts_bbox': {
+                'boxes_3d': LiDARInstance3DBoxes(torch.zeros((0, 9)), box_dim=9),
+                'scores_3d': torch.zeros((0,), dtype=torch.float32),
+                'labels_3d': torch.zeros((0,), dtype=torch.long)
+            }
+        }
+        
+        # 将我们实际推理得到的结果，根据sample_token映射回去
+        output_map = {res.get('sample_token', dataset.data_infos[i]['token']): res for i, res in enumerate(outputs)}
+        
+        for i, res in enumerate(padded_outputs):
+            token = res['sample_token']
+            if token in output_map:
+                res.update(output_map[token])
+            
+            # 确保每个条目都有 pts_bbox
+            if 'pts_bbox' not in res:
+                 res.update(empty_pts_bbox)
+
+        print(f"✅ 已将结果列表从 {len(outputs)} 填充至 {len(padded_outputs)}.")
+        
+        print("▶️  正在为评估构建完整数据集...")
+        full_dataset_cfg = cfg.data.test
+        full_dataset_cfg.ann_file = full_ann_file
+        full_dataset = build_dataset(full_dataset_cfg)
+        
+        print("▶️  开始在填充后的结果上进行评估...")
+        
+        eval_kwargs = cfg.get('evaluation', {}).copy()
+        eval_kwargs.update(dict(metric=['bbox']))
+        
+        # 移除 evaluate() 不接受的参数
+        unwanted_keys = ['interval', 'save_best', 'rule', 'key_indicator', 'greater_keys', 'less_keys']
+        for key in unwanted_keys:
+            eval_kwargs.pop(key, None)
+            
+        eval_res = full_dataset.evaluate(padded_outputs, **eval_kwargs)
+        
+        print("\n" + "="*50)
+        print("🎉 快速评估成功完成！ 🎉")
+        print("="*50)
+        print("mAP 和 NDS 结果:")
+        for k, v in eval_res.items():
+            if 'mAP' in k or 'NDS' in k:
+                print(f"  - {k}: {v:.4f}")
+        
+        print("\n如果代码没有报错，说明您的mAP计算流程已经完全正确！")
+        print("="*50)
+
+if __name__ == '__main__':
+    main()

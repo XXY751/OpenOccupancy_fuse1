@@ -3,11 +3,9 @@
 cd autodl-tmp/OpenOccupancy_fuse
 conda activate occ
 
-bash run.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py 4
+bash run.sh ./projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py 2
 
- python tools/test.py projects/configs/Cascade-Occupancy-Network/quick_test.py \
-                      work_dirs/Multimodal-TWO_2025-10-08_16-01/epoch_1.pth \
-                      --eval bbox
+
 python tools/fast_eval.py \
   projects/configs/Cascade-Occupancy-Network/Multimodal-R50_img1600_cascade_x4_deepfuse_TWO.py \
   work_dirs/Multimodal-TWO_2025-10-08_16-01/epoch_1.pth \
