@@ -134,26 +134,32 @@ class OccHead(nn.Module):
         self.empty_idx = empty_idx
         
     def forward_coarse_voxel(self, voxel_feats):
+        dtype = voxel_feats[0].dtype # Store original dtype
         output_occs = []
         output = {}
-        for feats, occ_conv in zip(voxel_feats, self.occ_convs):
+
+        # Cast inputs to float32
+        voxel_feats_float = [feat.float() for feat in voxel_feats]
+
+        for feats, occ_conv in zip(voxel_feats_float, self.occ_convs):
             output_occs.append(occ_conv(feats))
 
         if self.soft_weights:
             voxel_soft_weights = self.voxel_soft_weights(output_occs[0])
-            voxel_soft_weights = torch.softmax(voxel_soft_weights, dim=1)
+            voxel_soft_weights = torch.softmax(voxel_soft_weights, dim=1) # Already float
         else:
             voxel_soft_weights = torch.ones([output_occs[0].shape[0], self.num_point_sampling_feat, 1, 1, 1],).to(output_occs[0].device) / self.num_point_sampling_feat
 
-        out_voxel_feats = 0
+        out_voxel_feats = 0.0
         _, _, H, W, D= output_occs[0].shape
         for feats, weights in zip(output_occs, torch.unbind(voxel_soft_weights, dim=1)):
-            feats = F.interpolate(feats, size=[H, W, D], mode='trilinear', align_corners=False).contiguous()
-            out_voxel_feats += feats * weights.unsqueeze(1)
-        output['out_voxel_feats'] = [out_voxel_feats]
+            interp_feats = F.interpolate(feats, size=[H, W, D], mode='trilinear', align_corners=False).contiguous()
+            out_voxel_feats += interp_feats * weights.unsqueeze(1)
 
-        out_voxel = self.occ_pred_conv(out_voxel_feats)
-        output['occ'] = [out_voxel]
+        output['out_voxel_feats'] = [out_voxel_feats.to(dtype)] # Cast back to original dtype
+
+        out_voxel = self.occ_pred_conv(out_voxel_feats) # Keep in float for prediction
+        output['occ'] = [out_voxel.to(dtype)] # Cast back to original dtype
 
         return output
      
@@ -169,59 +175,62 @@ class OccHead(nn.Module):
         if self.cascade_ratio != 1:
             if self.sample_from_img or self.sample_from_voxel:
                 coarse_occ_mask = coarse_occ.argmax(1) != self.empty_idx
-                assert coarse_occ_mask.sum() > 0, 'no foreground in coarse voxel'
-                B, W, H, D = coarse_occ_mask.shape
-                coarse_coord_x, coarse_coord_y, coarse_coord_z = torch.meshgrid(torch.arange(W).to(coarse_occ.device),
-                            torch.arange(H).to(coarse_occ.device), torch.arange(D).to(coarse_occ.device), indexing='ij')
-                
-                output['fine_output'] = []
-                output['fine_coord'] = []
+                if coarse_occ_mask.sum() > 0:
+                    B, W, H, D = coarse_occ_mask.shape
+                    coarse_coord_x, coarse_coord_y, coarse_coord_z = torch.meshgrid(torch.arange(W).to(coarse_occ.device),
+                                torch.arange(H).to(coarse_occ.device), torch.arange(D).to(coarse_occ.device), indexing='ij')
+                    
+                    output['fine_output'] = []
+                    output['fine_coord'] = []
 
-                if self.sample_from_img and img_feats is not None:
-                    img_feats_ = img_feats[0]
-                    B_i,N_i,C_i, W_i, H_i = img_feats_.shape
-                    img_feats_ = img_feats_.reshape(-1, C_i, W_i, H_i)
-                    img_feats = [self.img_mlp_0(img_feats_).reshape(B_i, N_i, -1, W_i, H_i)]
+                    if self.sample_from_img and img_feats is not None:
+                        img_feats_ = img_feats[0]
+                        B_i,N_i,C_i, W_i, H_i = img_feats_.shape
+                        img_feats_ = img_feats_.reshape(-1, C_i, W_i, H_i)
+                        img_feats = [self.img_mlp_0(img_feats_).reshape(B_i, N_i, -1, W_i, H_i)]
 
-                for b in range(B):
-                    append_feats = []
-                    this_coarse_coord = torch.stack([coarse_coord_x[coarse_occ_mask[b]],
-                                                    coarse_coord_y[coarse_occ_mask[b]],
-                                                    coarse_coord_z[coarse_occ_mask[b]]], dim=0)  # 3, N
-                    if self.training:
-                        this_fine_coord = coarse_to_fine_coordinates(this_coarse_coord, self.cascade_ratio, topk=self.fine_topk)  # 3, 8N/64N
-                    else:
-                        this_fine_coord = coarse_to_fine_coordinates(this_coarse_coord, self.cascade_ratio)  # 3, 8N/64N
+                    for b in range(B):
+                        if coarse_occ_mask[b].sum() == 0:
+                            output['fine_output'].append(torch.empty(0, self.out_channel, device=coarse_occ.device))
+                            output['fine_coord'].append(torch.empty(3, 0, dtype=torch.long, device=coarse_occ.device))
+                            continue
+                            
+                        append_feats = []
+                        this_coarse_coord = torch.stack([coarse_coord_x[coarse_occ_mask[b]],
+                                                        coarse_coord_y[coarse_occ_mask[b]],
+                                                        coarse_coord_z[coarse_occ_mask[b]]], dim=0)
+                        if self.training:
+                            this_fine_coord = coarse_to_fine_coordinates(this_coarse_coord, self.cascade_ratio, topk=self.fine_topk)
+                        else:
+                            this_fine_coord = coarse_to_fine_coordinates(this_coarse_coord, self.cascade_ratio)
 
-                    output['fine_coord'].append(this_fine_coord)
-                    new_coord = this_fine_coord[None].permute(0,2,1).float().contiguous()  # x y z
+                        output['fine_coord'].append(this_fine_coord)
+                        new_coord = this_fine_coord[None].permute(0,2,1).float().contiguous()
 
-                    if self.sample_from_voxel:
-                        this_fine_coord = this_fine_coord.float()
-                        this_fine_coord[0, :] = (this_fine_coord[0, :]/(self.final_occ_size[0]-1) - 0.5) * 2
-                        this_fine_coord[1, :] = (this_fine_coord[1, :]/(self.final_occ_size[1]-1) - 0.5) * 2
-                        this_fine_coord[2, :] = (this_fine_coord[2, :]/(self.final_occ_size[2]-1) - 0.5) * 2
-                        this_fine_coord = this_fine_coord[None,None,None].permute(0,4,1,2,3).float()
-                        # 5D grid_sample input: [B, C, H, W, D]; cor: [B, N, 1, 1, 3]; output: [B, C, N, 1, 1]
-                        new_feat = F.grid_sample(out_voxel_feats[b:b+1].permute(0,1,4,3,2), this_fine_coord, mode='bilinear', padding_mode='zeros', align_corners=False)
-                        append_feats.append(new_feat[0,:,:,0,0].permute(1,0))
-                        assert torch.isnan(new_feat).sum().item() == 0
-                        
-                    # image branch
-                    if img_feats is not None and self.sample_from_img:
-                        W_new, H_new, D_new = W * self.cascade_ratio, H * self.cascade_ratio, D * self.cascade_ratio
-                        img_uv, img_mask = project_points_on_img(new_coord, rots=transform[0][b:b+1], trans=transform[1][b:b+1],
-                                    intrins=transform[2][b:b+1], post_rots=transform[3][b:b+1],
-                                    post_trans=transform[4][b:b+1], bda_mat=transform[5][b:b+1],
-                                    W_img=transform[6][1][b:b+1], H_img=transform[6][0][b:b+1],
-                                    pts_range=self.point_cloud_range, W_occ=W_new, H_occ=H_new, D_occ=D_new)  # 1 N n_cam 2
-                        for img_feat in img_feats:
-                            sampled_img_feat = F.grid_sample(img_feat[b].contiguous(), img_uv.contiguous(), align_corners=True, mode='bilinear', padding_mode='zeros')
-                            sampled_img_feat = sampled_img_feat * img_mask.permute(2,1,0)[:,None]
-                            sampled_img_feat = self.img_mlp(sampled_img_feat.sum(0)[:,:,0].permute(1,0))
-                            append_feats.append(sampled_img_feat)  # N C
-                            assert torch.isnan(sampled_img_feat).sum().item() == 0
-                    output['fine_output'].append(self.fine_mlp(torch.concat(append_feats, dim=1)))
+                        if self.sample_from_voxel:
+                            this_fine_coord_ = this_fine_coord.float()
+                            this_fine_coord_[0, :] = (this_fine_coord_[0, :]/(self.final_occ_size[0]-1) - 0.5) * 2
+                            this_fine_coord_[1, :] = (this_fine_coord_[1, :]/(self.final_occ_size[1]-1) - 0.5) * 2
+                            this_fine_coord_[2, :] = (this_fine_coord_[2, :]/(self.final_occ_size[2]-1) - 0.5) * 2
+                            this_fine_coord_ = this_fine_coord_[None,None,None].permute(0,4,1,2,3).float()
+                            new_feat = F.grid_sample(out_voxel_feats[b:b+1].permute(0,1,4,3,2), this_fine_coord_, mode='bilinear', padding_mode='zeros', align_corners=False)
+                            append_feats.append(new_feat[0,:,:,0,0].permute(1,0))
+                            assert torch.isnan(new_feat).sum().item() == 0
+                            
+                        if img_feats is not None and self.sample_from_img:
+                            W_new, H_new, D_new = W * self.cascade_ratio, H * self.cascade_ratio, D * self.cascade_ratio
+                            img_uv, img_mask = project_points_on_img(new_coord, rots=transform[0][b:b+1], trans=transform[1][b:b+1],
+                                        intrins=transform[2][b:b+1], post_rots=transform[3][b:b+1],
+                                        post_trans=transform[4][b:b+1], bda_mat=transform[5][b:b+1],
+                                        W_img=transform[6][1][b:b+1], H_img=transform[6][0][b:b+1],
+                                        pts_range=self.point_cloud_range, W_occ=W_new, H_occ=H_new, D_occ=D_new)
+                            for img_feat in img_feats:
+                                sampled_img_feat = F.grid_sample(img_feat[b].contiguous(), img_uv.contiguous(), align_corners=True, mode='bilinear', padding_mode='zeros')
+                                sampled_img_feat = sampled_img_feat * img_mask.permute(2,1,0)[:,None]
+                                sampled_img_feat = self.img_mlp(sampled_img_feat.sum(0)[:,:,0].permute(1,0))
+                                append_feats.append(sampled_img_feat)
+                                assert torch.isnan(sampled_img_feat).sum().item() == 0
+                        output['fine_output'].append(self.fine_mlp(torch.concat(append_feats, dim=1)))
 
         res = {
             'output_voxels': output['occ'],
@@ -232,8 +241,7 @@ class OccHead(nn.Module):
         return res
 
     def loss_voxel(self, output_voxels, target_voxels, tag):
-
-        # resize gt                       
+                      
         B, C, H, W, D = output_voxels.shape
         ratio = target_voxels.shape[2] // H
         if ratio != 1:
@@ -252,27 +260,32 @@ class OccHead(nn.Module):
 
         loss_dict = {}
 
-        # igore 255 = ignore noise. we keep the loss bascward for the label=0 (free voxels)
-        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(output_voxels, target_voxels, self.class_weights.type_as(output_voxels), ignore_index=255)
-        loss_dict['loss_voxel_sem_scal_{}'.format(tag)] = self.loss_voxel_sem_scal_weight * sem_scal_loss(output_voxels, target_voxels, ignore_index=255)
-        loss_dict['loss_voxel_geo_scal_{}'.format(tag)] = self.loss_voxel_geo_scal_weight * geo_scal_loss(output_voxels, target_voxels, ignore_index=255, non_empty_idx=self.empty_idx)
-        loss_dict['loss_voxel_lovasz_{}'.format(tag)] = self.loss_voxel_lovasz_weight * lovasz_softmax(torch.softmax(output_voxels, dim=1), target_voxels, ignore=255)
+        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(output_voxels.float(), target_voxels, self.class_weights.type_as(output_voxels), ignore_index=255)
+        loss_dict['loss_voxel_sem_scal_{}'.format(tag)] = self.loss_voxel_sem_scal_weight * sem_scal_loss(output_voxels.float(), target_voxels, ignore_index=255)
+        loss_dict['loss_voxel_geo_scal_{}'.format(tag)] = self.loss_voxel_geo_scal_weight * geo_scal_loss(output_voxels.float(), target_voxels, ignore_index=255, non_empty_idx=self.empty_idx)
+        loss_dict['loss_voxel_lovasz_{}'.format(tag)] = self.loss_voxel_lovasz_weight * lovasz_softmax(torch.softmax(output_voxels.float(), dim=1), target_voxels, ignore=255)
 
         return loss_dict
 
     def loss_point(self, fine_coord, fine_output, target_voxels, tag):
+        if fine_coord.numel() == 0:
+            return {
+                'loss_voxel_ce_{}'.format(tag): torch.tensor(0.0, device=fine_output.device),
+                'loss_voxel_sem_scal_{}'.format(tag): torch.tensor(0.0, device=fine_output.device),
+                'loss_voxel_geo_scal_{}'.format(tag): torch.tensor(0.0, device=fine_output.device),
+                'loss_voxel_lovasz_{}'.format(tag): torch.tensor(0.0, device=fine_output.device),
+            }
 
         selected_gt = target_voxels[:, fine_coord[0,:], fine_coord[1,:], fine_coord[2,:]].long()[0]
-        assert torch.isnan(selected_gt).sum().item() == 0, torch.isnan(selected_gt).sum().item()
-        assert torch.isnan(fine_output).sum().item() == 0, torch.isnan(fine_output).sum().item()
+        assert torch.isnan(selected_gt).sum().item() == 0
+        assert torch.isnan(fine_output).sum().item() == 0
 
         loss_dict = {}
 
-        # igore 255 = ignore noise. we keep the loss bascward for the label=0 (free voxels)
-        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(fine_output, selected_gt, ignore_index=255)
-        loss_dict['loss_voxel_sem_scal_{}'.format(tag)] = self.loss_voxel_sem_scal_weight * sem_scal_loss(fine_output, selected_gt, ignore_index=255)
-        loss_dict['loss_voxel_geo_scal_{}'.format(tag)] = self.loss_voxel_geo_scal_weight * geo_scal_loss(fine_output, selected_gt, ignore_index=255, non_empty_idx=self.empty_idx)
-        loss_dict['loss_voxel_lovasz_{}'.format(tag)] = self.loss_voxel_lovasz_weight * lovasz_softmax(torch.softmax(fine_output, dim=1), selected_gt, ignore=255)
+        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(fine_output.float(), selected_gt, ignore_index=255)
+        loss_dict['loss_voxel_sem_scal_{}'.format(tag)] = self.loss_voxel_sem_scal_weight * sem_scal_loss(fine_output.float(), selected_gt, ignore_index=255)
+        loss_dict['loss_voxel_geo_scal_{}'.format(tag)] = self.loss_voxel_geo_scal_weight * geo_scal_loss(fine_output.float(), selected_gt, ignore_index=255, non_empty_idx=self.empty_idx)
+        loss_dict['loss_voxel_lovasz_{}'.format(tag)] = self.loss_voxel_lovasz_weight * lovasz_softmax(torch.softmax(fine_output.float(), dim=1), selected_gt, ignore=255)
 
 
         return loss_dict
@@ -283,19 +296,22 @@ class OccHead(nn.Module):
         loss_dict = {}
         for index, output_voxel in enumerate(output_voxels):
             loss_dict.update(self.loss_voxel(output_voxel, target_voxels,  tag='c_{}'.format(index)))
-        if self.cascade_ratio != 1:
+            
+        if self.cascade_ratio != 1 and (self.sample_from_voxel or self.sample_from_img):
             loss_batch_dict = {}
-            if self.sample_from_voxel or self.sample_from_img:
-                for index, (fine_coord, fine_output) in enumerate(zip(output_coords_fine, output_voxels_fine)):
+            valid_batch_size = 0
+            for index, (fine_coord, fine_output) in enumerate(zip(output_coords_fine, output_voxels_fine)):
+                if fine_coord.numel() > 0:
+                    valid_batch_size += 1
                     this_batch_loss = self.loss_point(fine_coord, fine_output, target_voxels, tag='fine')
                     for k, v in this_batch_loss.items():
                         if k not in loss_batch_dict:
                             loss_batch_dict[k] = v
                         else:
                             loss_batch_dict[k] = loss_batch_dict[k] + v
+            
+            if valid_batch_size > 0:
                 for k, v in loss_batch_dict.items():
-                    loss_dict[k] = v / len(output_coords_fine)
+                    loss_dict[k] = v / valid_batch_size
             
         return loss_dict
-    
-        
