@@ -319,10 +319,16 @@ class OCCNetFusion(MVXTwoStageDetector):
         )
 
         pred_c = output['output_voxels'][0]
-        SC_metric, _ = self.evaluation_semantic(
-            pred_c, gt_occ, eval_type='SC', visible_mask=visible_mask)
-        SSC_metric, SSC_occ_metric = self.evaluation_semantic(
-            pred_c, gt_occ, eval_type='SSC', visible_mask=visible_mask)
+
+        # <<< FIX: 无 GT 时跳过指标计算
+        SC_metric = None
+        SSC_metric = None
+        SSC_occ_metric = None
+        if gt_occ is not None:
+            SC_metric, _ = self.evaluation_semantic(
+                pred_c, gt_occ, eval_type='SC', visible_mask=visible_mask)
+            SSC_metric, SSC_occ_metric = self.evaluation_semantic(
+                pred_c, gt_occ, eval_type='SSC', visible_mask=visible_mask)
 
         pred_f = None
         SSC_metric_fine = None
@@ -331,14 +337,18 @@ class OCCNetFusion(MVXTwoStageDetector):
                 fine_pred = output['output_voxels_fine'][0]
                 fine_coord = output['output_coords_fine'][0]
                 pred_f = self.empty_idx * torch.ones_like(
-                    gt_occ)[:, None].repeat(1, fine_pred.shape[1], 1, 1, 1).float()
-                pred_f[:, :, fine_coord[0], fine_coord[1], fine_coord[2]] = fine_pred.permute(1, 0)[None]
+                    gt_occ)[:, None].repeat(1, fine_pred.shape[1], 1, 1, 1).float() if gt_occ is not None \
+                    else output['output_voxels_fine'][0]  # 无 GT 时直接拿网络输出
+                if gt_occ is not None:
+                    pred_f[:, :, fine_coord[0], fine_coord[1], fine_coord[2]] = fine_pred.permute(1, 0)[None]
             else:
                 pred_f = output['output_voxels_fine'][0]
-            SC_metric, _ = self.evaluation_semantic(
-                pred_f, gt_occ, eval_type='SC', visible_mask=visible_mask)
-            SSC_metric_fine, _ = self.evaluation_semantic(
-                pred_f, gt_occ, eval_type='SSC', visible_mask=visible_mask)
+            # <<< FIX: 细分指标同样判空 GT
+            if gt_occ is not None:
+                _SC_f, _ = self.evaluation_semantic(
+                    pred_f, gt_occ, eval_type='SC', visible_mask=visible_mask)
+                SSC_metric_fine, _ = self.evaluation_semantic(
+                    pred_f, gt_occ, eval_type='SSC', visible_mask=visible_mask)
         
         det_out = {
             'boxes_3d': LiDARInstance3DBoxes(torch.zeros((0, 9), dtype=torch.float32), box_dim=9),
@@ -402,16 +412,23 @@ class OCCNetFusion(MVXTwoStageDetector):
         return [test_output]
 
     def evaluation_semantic(self, pred, gt, eval_type, visible_mask=None):
+        # <<< FIX: 判空，兼容无 GT 的评估阶段
+        if gt is None:
+            return None, None
+
         _, H, W, D = gt.shape
         pred = F.interpolate(pred, size=[H, W, D], mode='trilinear', align_corners=False).contiguous()
         pred = torch.argmax(pred[0], dim=0).cpu().numpy()
-        gt = gt[0].cpu().numpy().astype(np.int)
+        gt = gt[0].cpu().numpy().astype(np.int64)  # <<< FIX: 避免 np.int 过期
+
         noise_mask = gt != 255
 
         if eval_type == 'SC':
-            gt[gt != self.empty_idx] = 1
-            pred[pred != self.empty_idx] = 1
-            return fast_hist(pred[noise_mask], gt[noise_mask], max_label=2), None
+            gt_bin = gt.copy()
+            pred_bin = pred.copy()
+            gt_bin[gt_bin != self.empty_idx] = 1
+            pred_bin[pred_bin != self.empty_idx] = 1
+            return fast_hist(pred_bin[noise_mask], gt_bin[noise_mask], max_label=2), None
 
         if eval_type == 'SSC':
             hist_occ = None

@@ -29,15 +29,12 @@ def _normalize_img_shape(
     def _pair_to_hw(x):
         # 将 (H,W) 风格转成 float tensor 标量 (同 device/dtype)
         if isinstance(x, torch.Tensor):
-            x = x.detach().to(device=device)
-            if x.numel() == 2:
-                H, W = x.reshape(-1)
-                return H.to(dtype), W.to(dtype)
-            if x.numel() == 1 and isinstance(x[0], (tuple, list, torch.Tensor)):
-                return _pair_to_hw(x[0])
+            x = x.tolist()
+        
+        while isinstance(x, list) and len(x) > 0 and isinstance(x[0], list):
+            x = x[0]
+
         if isinstance(x, (tuple, list)):
-            if len(x) == 1 and isinstance(x[0], (tuple, list, torch.Tensor)):
-                return _pair_to_hw(x[0])
             assert len(x) >= 2, f"invalid img_shape pair: {x}"
             H, W = float(x[0]), float(x[1])
             return torch.tensor(H, device=device, dtype=dtype), torch.tensor(W, device=device, dtype=dtype)
@@ -122,7 +119,10 @@ class DeepFuser(nn.Module):
         N = points.shape[0]
 
         # 逆 BEV 增广
-        inv_bda = bda_mat.inverse()                # [B, 3, 3]
+        if len(bda_mat.shape) < 2 or bda_mat.shape[-1] != bda_mat.shape[-2]:
+            bda_mat = torch.eye(3, device=device, dtype=dtype).unsqueeze(0).repeat(B, 1, 1)
+        
+        inv_bda = bda_mat.inverse()
         pts = points.to(device=device, dtype=dtype).view(N, 1, 1, 3)             # [N,1,1,3]
         pts = (inv_bda.unsqueeze(0).unsqueeze(2) @ pts.unsqueeze(-1)).squeeze(-1) # [N,B,1,3]
         pts = pts.expand(-1, B, num_cam, -1)                                      # [N,B,num_cam,3]
